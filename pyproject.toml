@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pythonaar"
+version = "0.1.0"
+description = "Transformer thermal models (IEEE C57.91 Clause 7 and Annex G) and ambient adjusted ratings"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "T. C. Raymond" }]
+keywords = ["transformer", "thermal model", "IEEE C57.91", "ambient adjusted rating", "hot spot", "top oil"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Other Audience",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
+]
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "openpyxl",
+]
+
+[project.optional-dependencies]
+report = ["python-docx"]
+test = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pythonaar"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/pythonaar", "tests", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
