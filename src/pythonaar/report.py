@@ -334,7 +334,7 @@ def _add_title_page(
     doc.add_paragraph(
         " ".join([
             f"Ratings are calculated at constant air temperatures from {air_F[0]:.0f} °F to {air_F[-1]:.0f} °F "
-            f"in {step_F:g} °F steps, in the top cooling stage, or the manual stage where one is set. "
+            f"in {step_F:g} °F steps, with the cooling switching as set or held in its manual stage. "
             "Each emergency rating starts from the steady state at the normal rating, at the same air temperature.",
             *notes,
         ])
@@ -476,8 +476,8 @@ def write_seasonal_report(
     _note(
         doc,
         " ".join([
-            "Ratings are at each season's rating air temperature, in the top cooling stage, or the manual stage "
-            "where one is set. Each emergency rating starts from the steady state at the normal rating.",
+            "Ratings are at each season's rating air temperature, with the cooling switching as set or held in its "
+            "manual stage. Each emergency rating starts from the steady state at the normal rating.",
             *notes,
         ]),
     )

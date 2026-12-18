@@ -193,6 +193,10 @@ class Transformer:
         """The 0-based stage held when switches_on is Manual."""
         return (self.num_stages if self.manual_stage is None else self.manual_stage) - 1
 
+    def switches_automatically(self) -> bool:
+        """True if the cooling stage can change during a run: more than one stage, and not held manually."""
+        return self.num_stages > 1 and self.switches_on != SwitchesOn.Manual
+
     def uses_default_switch_points(self) -> bool:
         """True if the stage switches automatically between more than one stage and every switch point in use is blank."""
         n = self.num_stages

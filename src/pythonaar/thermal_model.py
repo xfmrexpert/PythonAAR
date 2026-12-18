@@ -220,7 +220,7 @@ class ThermalModel(ABC):
         return self.tfmr.manual_stage_index() if self.tfmr.switches_on == SwitchesOn.Manual else 0
 
     def rating_stage(self) -> int:
-        """Stage ratings are calculated in: the manual stage, or else the last, with all cooling in service."""
+        """Stage held for ratings when the cooling does not switch: the manual stage, or else the last."""
         return self.tfmr.manual_stage_index() if self.tfmr.switches_on == SwitchesOn.Manual else self.tfmr.num_stages - 1
 
     @abstractmethod
@@ -242,7 +242,7 @@ class ThermalModel(ABC):
         air_temp_C: float,
         load_pu: float,
         initial: Temps | None = None,
-        tol_C: float = 0.01,
+        tol_C: float = 1e-4,
         settle_min: float = 30.0,
         max_hours: float = 240.0,
         return_cycle_peak: bool = False,
@@ -455,16 +455,27 @@ class ThermalModel(ABC):
         The cycle has settled when it ends in the cooling stage it started in, with hot spot and top oil
         within tol_C of their starting values. The returned result's final state is then also its
         starting state, within tol_C.
+
+        Automatic cooling can cycle on a period that never lines up with the day, so the end state never
+        returns to the start. With automatic switching the cycle is then also taken as settled once two
+        cycles in a row reach the same peak hot spot and top oil, within tol_C. The day's aging then depends
+        on where in the cooling cycle the day starts, and can differ from day to day.
         """
         if max_cycles < 1:
             raise ValueError(f"max_cycles must be at least 1, got {max_cycles}")
         start = initial
+        previous: SimulationResult | None = None
         for _ in range(max_cycles):
             result = self.run_temperaturecalc(time_h, load_pu, ambient_C, DT_Print, start)
             end = result.final
             if (start is not None and end.stage == start.stage
                     and abs(end.T_hs - start.T_hs) < tol_C and abs(end.T_to - start.T_to) < tol_C):
                 return result
+            if (previous is not None and self.tfmr.switches_automatically()
+                    and abs(result.T_hs_max - previous.T_hs_max) < tol_C
+                    and abs(result.T_to_max - previous.T_to_max) < tol_C):
+                return result
+            previous = result
             start = end
         raise RuntimeError(f"Did not reach quasi-steady-state within {tol_C} C after {max_cycles} cycles")
 

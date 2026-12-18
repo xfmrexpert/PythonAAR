@@ -13,9 +13,9 @@
 # limitations under the License.
 
 import copy
-import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -26,8 +26,10 @@ import matplotlib.pyplot as plt
 from .thermal_model import (
     RatingResult,
     SimulationResult,
+    Temps,
     ThermalModel,
 )
+from .transformer import Transformer
 
 # Air temperature grid (C), (N, 3) normal / LTE / STE ratings (MVA), and what limits each
 AARTable = tuple[np.ndarray, np.ndarray, list[list[str]]]
@@ -36,133 +38,221 @@ AARTable = tuple[np.ndarray, np.ndarray, list[list[str]]]
 def FtoC(temp_F: float) -> float:
     return (temp_F - 32.0) * 5.0 / 9.0
 
-def _all_cooling_in_service(calc: Callable[..., RatingResult]) -> Callable[..., RatingResult]:
-    """Rate in the rating stage (the top, or the manual stage) with no fan switching.
+# Load cycles: 24 hourly values, each holding for its hour
+HOURS_PER_CYCLE = 24
 
-    With hot spot fan control the steady state depends on the search path
-    (hysteresis) and can cycle without settling, which the search reads as a
-    limit violation.
+
+@dataclass
+class DailyCycle:
+    """24 hourly air temperatures and loads, each value holding for its hour.
+
+    Loads are in MVA, or with load_in_MVA False, per unit of the transformer's PU_base.
     """
-    @functools.wraps(calc)
-    def wrapper(model: ThermalModel, *args, **kwargs) -> RatingResult:
-        held = model.hold_stage
-        model.hold_stage = True
-        try:
-            return calc(model, *args, **kwargs)
-        finally:
-            model.hold_stage = held
-    return wrapper
+    air_temp_C: Sequence[float]
+    load: Sequence[float]
+    load_in_MVA: bool = False
 
-@_all_cooling_in_service
-def calc_normal_AAR_at(model: ThermalModel, 
-                       air_temp_C: float, 
-                       max_HS_C: float, 
+    def __post_init__(self) -> None:
+        for name in ("air_temp_C", "load"):
+            values = getattr(self, name)
+            if len(values) != HOURS_PER_CYCLE or not np.isfinite(values).all():
+                raise ValueError(f"{name} must be {HOURS_PER_CYCLE} finite hourly values")
+        if min(self.load) < 0:
+            raise ValueError("load must not be negative")
+
+    @classmethod
+    def flat(cls, air_temp_C: float, load: float, load_in_MVA: bool = False) -> "DailyCycle":
+        return cls([air_temp_C] * HOURS_PER_CYCLE, [load] * HOURS_PER_CYCLE, load_in_MVA)
+
+    def loads_MVA(self, xfmr: Transformer) -> list[float]:
+        return [float(v) if self.load_in_MVA else float(v) * xfmr.PU_base for v in self.load]
+
+    def times_h(self) -> list[float]:
+        """Hour boundaries with each interior one repeated, so each hour's value is a step."""
+        return [float(t) for h in range(HOURS_PER_CYCLE) for t in (h, h + 1)]
+
+    def air_profile(self) -> list[float]:
+        return [float(v) for v in self.air_temp_C for _ in range(2)]
+
+
+@dataclass
+class CycleRatingResult:
+    L_MVA: float = 0.0  # Rating: the peak load of the scaled rating cycle
+    scale: float = 0.0  # Factor applied to the rating cycle's loads
+    T_to: float = 0.0  # Peak top oil temperature over the rating cycle
+    T_hs: float = 0.0  # Peak hot spot temperature over the rating cycle
+    LOL_pct: float = 0.0  # Loss of life over the rating cycle, in percent of normal insulation life
+    limited_by: str = ""  # "TO", "HS", "LOL" or "PU"
+    simulation: SimulationResult = field(default_factory=SimulationResult)  # The rating cycle at the rating
+    preload: SimulationResult = field(default_factory=SimulationResult)  # The settled preload cycle
+
+
+def _scan_step_MVA(model: ThermalModel, scan_step_pct: float) -> float | None:
+    """Scan step for the rating search when the cooling switches automatically, else None to bisect.
+
+    With automatic switching, temperatures need not rise steadily with load: between the switch points
+    the cooling can cycle, and with top oil control the hot spot can overshoot before the fans start.
+    """
+    if not model.tfmr.switches_automatically():
+        return None
+    if not np.isfinite(scan_step_pct) or scan_step_pct <= 0:
+        raise ValueError("scan_step_pct must be positive")
+    return scan_step_pct / 100 * model.tfmr.PU_base
+
+
+def _highest_load(passes: Callable[[float], bool], max_MVA: float, scan_step_MVA: float | None,
+                  tol_MVA: float = 1e-4) -> float:
+    """Highest load from 0 to max_MVA at which it and every lower load pass; passes(0.0) must be True.
+
+    Without a scan step, temperatures are taken to rise with load and the range is bisected. With one,
+    loads are tried upward in steps to the first failure, then bisected within that step, so a band of
+    failing loads narrower than the step can be missed.
+    """
+    lo_MVA, hi_MVA = 0.0, max_MVA
+    if scan_step_MVA is None:
+        if passes(hi_MVA):
+            return hi_MVA
+    else:
+        while lo_MVA < max_MVA:
+            next_MVA = min(lo_MVA + scan_step_MVA, max_MVA)
+            if not passes(next_MVA):
+                hi_MVA = next_MVA
+                break
+            lo_MVA = next_MVA
+        else:
+            return max_MVA
+    while hi_MVA - lo_MVA > tol_MVA:
+        mid_MVA = (lo_MVA + hi_MVA) / 2
+        if passes(mid_MVA):
+            lo_MVA = mid_MVA
+        else:
+            hi_MVA = mid_MVA
+    return lo_MVA
+
+
+def _limit_code(margins: tuple[float, float, float], load_MVA: float, max_load_MVA: float) -> str:
+    """What limits a rating: the load cap if it was reached, otherwise the limit with the least margin."""
+    if load_MVA == max_load_MVA and min(margins) >= 0:
+        return "PU"
+    return ("TO", "HS", "LOL")[margins.index(min(margins))]
+
+
+def _overrun() -> SimulationResult:
+    """A run the model could not integrate, which is well past every limit."""
+    overrun = SimulationResult()
+    overrun.T_to_max = overrun.T_hs_max = overrun.LOL_pct = math.inf
+    return overrun
+
+
+def calc_normal_AAR_at(model: ThermalModel,
+                       air_temp_C: float,
+                       max_HS_C: float,
                        max_TO_C: float,
-                       max_LOL_pct: float, 
-                       max_load_PU: float, 
-                       LOL_window_hrs: float = 24.0) -> RatingResult:
-    """Search in MVA, with the PU cap based on the highest nameplate MVA. The model must be initialized."""
+                       max_LOL_pct: float,
+                       max_load_PU: float,
+                       LOL_window_hrs: float = 24.0,
+                       scan_step_pct: float = 5.0) -> RatingResult:
+    """Highest steady load, in MVA, within the limits and the PU cap. The model must be initialized.
+
+    With the cooling held (Manual, or a single stage), the steady states are run in the rating stage.
+    With automatic switching, every steady state starts from the same state, the start stage at its
+    rated rises, as the result can depend on the path; a load at which the cooling cycles is judged
+    by the hottest point of the cycle, aging included.
+    """
     if not np.isfinite(max_load_PU) or max_load_PU < 0:
         raise ValueError("max_load_PU must be finite and nonnegative")
     xfmr = model.tfmr
     max_load_MVA = max_load_PU * xfmr.PU_base
-    stage = model.rating_stage()
+    scan_step_MVA = _scan_step_MVA(model, scan_step_pct)
+    switching = scan_step_MVA is not None
+    start = model.rated_start(air_temp_C, model.start_stage() if switching else model.rating_stage())
+    states: dict[float, Temps | None] = {}
 
-    settled = model.rated_start(air_temp_C, stage)
-
-    def steady_state(load_MVA: float) -> tuple[float, float, float]:
-        nonlocal settled
-        try:
-            # Warm start from the last evaluation; the search visits nearby loads
-            settled = model.run_to_steady_state(air_temp_C, load_MVA / xfmr.MVA_base[0], settled)
-        except (OverflowError, RuntimeError):
-            # A load the model cannot settle at is well past every limit
-            return math.inf, math.inf, math.inf
-        return settled.T_to, settled.T_hs, model.aging_factor(settled.T_hs)
+    def steady_state(load_MVA: float) -> Temps | None:
+        nonlocal start
+        if load_MVA not in states:
+            try:
+                state = model.run_to_steady_state(
+                    air_temp_C, load_MVA / xfmr.MVA_base[0], start, return_cycle_peak=True
+                )
+            except (OverflowError, RuntimeError):
+                state = None  # A load the model cannot settle at is well past every limit
+            if state is not None and not switching:
+                start = state  # Warm start; the search visits nearby loads
+            states[load_MVA] = state
+        return states[load_MVA]
 
     def margins(load_MVA: float) -> tuple[float, float, float]:
-        T_to, T_hs, F_aa = steady_state(load_MVA)
-        return (max_TO_C - T_to, max_HS_C - T_hs, max_LOL_pct - model.loss_of_life(F_aa, hours=LOL_window_hrs))
+        state = steady_state(load_MVA)
+        if state is None:
+            return -math.inf, -math.inf, -math.inf
+        F_aa = model.aging_factor(state.T_hs)
+        return (max_TO_C - state.T_to, max_HS_C - state.T_hs,
+                max_LOL_pct - model.loss_of_life(F_aa, hours=LOL_window_hrs))
 
-    # Find L_MVA that meets but does not exceed TO, HS, and FAA limits.
-    # All three responses rise monotonically with load, so the smallest of the
-    # three margins is negative if and only if some limit is exceeded.
     result = RatingResult()
-    if min(margins(0.0)) < 0:
-        result.temps = copy.copy(settled)
-        return result  # Ambient alone exceeds a limit
-
-    lo_MVA = 0.0
-    hi_MVA = max_load_MVA
-    if min(margins(hi_MVA)) >= 0:
-        lo_MVA = hi_MVA
-    else:
-        for _ in range(60):
-            mid_MVA = (lo_MVA + hi_MVA) / 2
-            if min(margins(mid_MVA)) < 0:
-                hi_MVA = mid_MVA
-            else:
-                lo_MVA = mid_MVA
-
-    result.L = lo_MVA / xfmr.MVA_base[stage]
-    result.L_MVA = lo_MVA
-    result.T_to, result.T_hs, result.F_aa = steady_state(lo_MVA)
+    load_MVA = 0.0
+    if min(margins(0.0)) >= 0:
+        load_MVA = _highest_load(lambda L: min(margins(L)) >= 0, max_load_MVA, scan_step_MVA)
+    # Otherwise ambient alone exceeds a limit, and the rating is 0
+    state = steady_state(load_MVA)
+    result.limited_by = model.label_limit(_limit_code(margins(load_MVA), load_MVA, max_load_MVA))
+    if state is None:
+        return result
+    result.L_MVA = load_MVA
+    result.L = load_MVA / xfmr.MVA_base[state.stage]
+    result.T_to, result.T_hs, result.F_aa = state.T_to, state.T_hs, model.aging_factor(state.T_hs)
     result.LOL_pct = model.loss_of_life(result.F_aa, hours=LOL_window_hrs)
-    binding = margins(lo_MVA)
-    code = "PU" if lo_MVA == max_load_MVA else ("TO", "HS", "LOL")[binding.index(min(binding))]
-    result.limited_by = model.label_limit(code)
-    result.temps = copy.copy(settled)
+    result.temps = copy.copy(state)
     return result
 
-@_all_cooling_in_service
-def calc_emergency_AAR_at(model: ThermalModel, 
-                          air_temp_C: float, 
-                          preload: RatingResult, 
-                          duration_hrs: float, 
-                          emerg_max_HS_C: float, 
-                          emerg_max_TO_C: float, 
-                          emerg_max_LOL_pct: float, 
-                          max_load_PU: float, 
-                          LOL_window_hrs: float = 24.0) -> RatingResult:
-    """Search emergency MVA, with the PU cap based on the highest nameplate MVA.
 
-    Search tolerance is 1e-4 MVA. Return to the normal preload for the rest
-    of the day after duration_hrs.
+def calc_emergency_AAR_at(model: ThermalModel,
+                          air_temp_C: float,
+                          preload: RatingResult,
+                          duration_hrs: float,
+                          emerg_max_HS_C: float,
+                          emerg_max_TO_C: float,
+                          emerg_max_LOL_pct: float,
+                          max_load_PU: float,
+                          LOL_window_hrs: float = 24.0,
+                          scan_step_pct: float = 5.0) -> RatingResult:
+    """Highest emergency load, in MVA, within the limits and the PU cap, starting from the normal rating's steady state.
+
+    The load returns to the normal preload for the rest of the day after duration_hrs. The cooling
+    switches as set. Search tolerance is 1e-4 MVA.
     """
     if not np.isfinite(max_load_PU) or max_load_PU < 0:
         raise ValueError("max_load_PU must be finite and nonnegative")
 
     xfmr = model.tfmr
-
     max_load_MVA = max_load_PU * xfmr.PU_base
-    # Start from the steady state the normal rating settled at
-    stage = model.rating_stage()
+    scan_step_MVA = _scan_step_MVA(model, scan_step_pct)
     start = copy.copy(preload.temps)
     start.T_a = air_temp_C
 
     # Aging has to be integrated over the whole day, so the run continues at the
     # normal rating once the contingency period ends.
     preload_stage0_PU = preload.L_MVA / xfmr.MVA_base[0]
+    runs: dict[float, SimulationResult] = {}
 
     def simulate(load_MVA: float) -> SimulationResult:
-        load_stage0_PU = load_MVA / xfmr.MVA_base[0]
-        if duration_hrs < LOL_window_hrs:
-            time_h = [0.0, duration_hrs, duration_hrs+.01, LOL_window_hrs]
-            load_pu = [load_stage0_PU, load_stage0_PU, preload_stage0_PU, preload_stage0_PU]
-        else:
-            time_h = [0.0, duration_hrs]
-            load_pu = [load_stage0_PU, load_stage0_PU]
-        try:
-            return model.run_temperaturecalc(time_h, load_pu, [air_temp_C] * len(time_h), 5, start)
-        except OverflowError:
-            # A load the model cannot integrate is well past every limit
-            overrun = SimulationResult()
-            overrun.T_to_max = math.inf
-            overrun.T_hs_max = math.inf
-            overrun.LOL_pct = math.inf
-            return overrun
+        if load_MVA not in runs:
+            load_stage0_PU = load_MVA / xfmr.MVA_base[0]
+            if duration_hrs < LOL_window_hrs:
+                time_h = [0.0, duration_hrs, duration_hrs+.01, LOL_window_hrs]
+                load_pu = [load_stage0_PU, load_stage0_PU, preload_stage0_PU, preload_stage0_PU]
+            else:
+                time_h = [0.0, duration_hrs]
+                load_pu = [load_stage0_PU, load_stage0_PU]
+            try:
+                runs[load_MVA] = model.run_temperaturecalc(time_h, load_pu, [air_temp_C] * len(time_h), 5, start)
+            except OverflowError:
+                runs[load_MVA] = _overrun()
+        return runs[load_MVA]
 
-    def margins(sim: SimulationResult) -> tuple[float, float, float]:
+    def margins(load_MVA: float) -> tuple[float, float, float]:
+        sim = simulate(load_MVA)
         return (
             emerg_max_TO_C - sim.T_to_max,
             emerg_max_HS_C - sim.T_hs_max,
@@ -170,32 +260,86 @@ def calc_emergency_AAR_at(model: ThermalModel,
         )
 
     result = RatingResult()
-    if min(margins(simulate(0.0))) < 0:
-        return result  # The preload alone already exceeds an emergency limit
-
-    lo_MVA = 0.0
-    hi_MVA = max_load_MVA
-    if min(margins(simulate(hi_MVA))) >= 0:
-        lo_MVA = hi_MVA
-    else:
-        while hi_MVA - lo_MVA > 1e-4:
-            mid_MVA = (lo_MVA + hi_MVA) / 2
-            if min(margins(simulate(mid_MVA))) < 0:
-                hi_MVA = mid_MVA
-            else:
-                lo_MVA = mid_MVA
-
-    sim = simulate(lo_MVA)
-    result.L = lo_MVA / xfmr.MVA_base[stage]
-    result.L_MVA = lo_MVA
+    load_MVA = 0.0
+    if min(margins(0.0)) >= 0:
+        load_MVA = _highest_load(lambda L: min(margins(L)) >= 0, max_load_MVA, scan_step_MVA)
+    # Otherwise even a light emergency load followed by the preload exceeds a limit, and the rating is 0
+    sim = simulate(load_MVA)
+    result.limited_by = model.label_limit(_limit_code(margins(load_MVA), load_MVA, max_load_MVA))
+    result.L = load_MVA / xfmr.MVA_base[sim.final.stage]
+    result.L_MVA = load_MVA
     result.T_to = sim.T_to_max
     result.T_hs = sim.T_hs_max
     result.F_aa = sim.A_eq
     result.LOL_pct = sim.LOL_pct
-    binding = margins(sim)
-    code = "PU" if lo_MVA == max_load_MVA else ("TO", "HS", "LOL")[binding.index(min(binding))]
-    result.limited_by = model.label_limit(code)
     return result
+
+
+def calc_cycle_rating(model: ThermalModel,
+                      preload: DailyCycle,
+                      rating: DailyCycle,
+                      max_HS_C: float,
+                      max_TO_C: float,
+                      max_LOL_pct: float,
+                      max_load_PU: float,
+                      scan_step_pct: float = 5.0) -> CycleRatingResult:
+    """Rating for a daily rating cycle, after the preload cycle has settled. The model must be initialized.
+
+    The preload cycle is repeated, from the start stage at its rated rises, until it ends where it began
+    (run_to_quasi_steady_state). The rating cycle then runs from that state, with its loads scaled so its
+    peak is the trial load; the rating is the highest peak at which the cycle's peak top oil and hot
+    spot and its loss of life stay within the limits, and the peak is within the PU cap. The preload
+    is not scaled; to rate a repeating cycle, pass the same cycle as both. The cooling switches as set.
+    """
+    if not np.isfinite(max_load_PU) or max_load_PU < 0:
+        raise ValueError("max_load_PU must be finite and nonnegative")
+    xfmr = model.tfmr
+    shape_MVA = rating.loads_MVA(xfmr)
+    peak_MVA = max(shape_MVA)
+    if peak_MVA <= 0:
+        raise ValueError("The rating cycle needs a positive load in at least one hour")
+    max_load_MVA = max_load_PU * xfmr.PU_base
+    scan_step_MVA = _scan_step_MVA(model, scan_step_pct)
+
+    def stage0_pu(loads_MVA: Sequence[float]) -> list[float]:
+        return [v / xfmr.MVA_base[0] for v in loads_MVA for _ in range(2)]
+
+    settled = model.run_to_quasi_steady_state(
+        preload.times_h(), stage0_pu(preload.loads_MVA(xfmr)), preload.air_profile(), 60,
+        model.rated_start(float(preload.air_temp_C[0]), model.start_stage()),
+    )
+    runs: dict[float, SimulationResult] = {}
+
+    def simulate(load_MVA: float) -> SimulationResult:
+        if load_MVA not in runs:
+            loads = stage0_pu([v * load_MVA / peak_MVA for v in shape_MVA])
+            try:
+                runs[load_MVA] = model.run_temperaturecalc(
+                    rating.times_h(), loads, rating.air_profile(), 60, copy.copy(settled.final)
+                )
+            except OverflowError:
+                runs[load_MVA] = _overrun()
+        return runs[load_MVA]
+
+    def margins(load_MVA: float) -> tuple[float, float, float]:
+        sim = simulate(load_MVA)
+        return max_TO_C - sim.T_to_max, max_HS_C - sim.T_hs_max, max_LOL_pct - sim.LOL_pct
+
+    load_MVA = 0.0
+    if min(margins(0.0)) >= 0:
+        load_MVA = _highest_load(lambda L: min(margins(L)) >= 0, max_load_MVA, scan_step_MVA)
+    sim = simulate(load_MVA)
+    return CycleRatingResult(
+        L_MVA=load_MVA,
+        scale=load_MVA / peak_MVA,
+        T_to=sim.T_to_max,
+        T_hs=sim.T_hs_max,
+        LOL_pct=sim.LOL_pct,
+        limited_by=model.label_limit(_limit_code(margins(load_MVA), load_MVA, max_load_MVA)),
+        simulation=sim,
+        preload=settled,
+    )
+
 
 def calc_aar_table(
     model: ThermalModel,
@@ -215,18 +359,18 @@ def calc_aar_table(
     STE_max_load_PU: float,
     Ta_lo: float = -30.0,
     Ta_hi: float = 45.0,
-    step: float = 2.5
+    step: float = 2.5,
+    scan_step_pct: float = 5.0,
 ) -> tuple[np.ndarray, np.ndarray, list[list[str]]]:
     """Normal, LTE, and STE ratings at each air temperature.
 
     Return the temperature grid, an (N, 3) MVA array, and matching limiting
     factors. Columns are ordered normal, LTE, STE. Both emergency ratings
     start from the same normal preload at a constant ambient temperature.
+    scan_step_pct is the rating search's load step with automatic cooling switching (see _highest_load).
     """
     if not np.isfinite([Ta_lo, Ta_hi, step]).all() or step <= 0 or Ta_hi < Ta_lo:
         raise ValueError("Temperature bounds must be finite and ordered, with a positive step")
-
-    xfmr = model.tfmr
 
     grid = np.arange(Ta_lo, Ta_hi + step / 2, step)
     ratings_MVA = np.empty((len(grid), 3))
@@ -236,12 +380,17 @@ def calc_aar_table(
     
     for index, temperature in enumerate(grid):
         air_temp_C = float(temperature)
-        preload = calc_normal_AAR_at(model, air_temp_C, norm_max_HS_C, norm_max_TO_C, norm_max_LOL_pct, norm_max_load_PU)
+        preload = calc_normal_AAR_at(
+            model, air_temp_C, norm_max_HS_C, norm_max_TO_C, norm_max_LOL_pct, norm_max_load_PU,
+            scan_step_pct=scan_step_pct,
+        )
         LTE = calc_emergency_AAR_at(
-            model, air_temp_C, preload, LTE_duration_hrs, LTE_max_HS_C, LTE_max_TO_C, LTE_max_LOL_pct, LTE_max_load_PU
+            model, air_temp_C, preload, LTE_duration_hrs, LTE_max_HS_C, LTE_max_TO_C, LTE_max_LOL_pct, LTE_max_load_PU,
+            scan_step_pct=scan_step_pct,
         )
         STE = calc_emergency_AAR_at(
-            model, air_temp_C, preload, STE_duration_hrs, STE_max_HS_C, STE_max_TO_C, STE_max_LOL_pct, STE_max_load_PU
+            model, air_temp_C, preload, STE_duration_hrs, STE_max_HS_C, STE_max_TO_C, STE_max_LOL_pct, STE_max_load_PU,
+            scan_step_pct=scan_step_pct,
         )
         results = (preload, LTE, STE)
         ratings_MVA[index] = [result.L_MVA for result in results]

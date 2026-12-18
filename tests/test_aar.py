@@ -16,7 +16,9 @@
 
 import pytest
 
-from pythonaar.aar import FtoC, calc_emergency_AAR_at, calc_normal_AAR_at, default_aar_limits
+from pythonaar.aar import (
+    DailyCycle, FtoC, _highest_load, calc_cycle_rating, calc_emergency_AAR_at, calc_normal_AAR_at, default_aar_limits,
+)
 from pythonaar.bottom_oil_model import BottomOilModel
 from pythonaar.seasonal import calc_seasonal_table
 from pythonaar.thermal_model import RatingResult, ThermalModel
@@ -89,6 +91,38 @@ def test_manual_cooling_rates_in_the_manual_stage(two_stage: Transformer) -> Non
     fans_off = normal(ready(TopOilModel(two_stage)), 30.0)
     assert fans_off.temps.stage == 0
     assert fans_off.L_MVA < full_cooling.L_MVA
+
+
+def test_scan_stops_below_a_failing_band_that_bisection_would_skip() -> None:
+    def passes(load_MVA: float) -> bool:  # Fails only between 40 and 42 MVA, as when cooling cycles
+        return not 40.0 <= load_MVA <= 42.0
+    assert _highest_load(passes, 100.0, scan_step_MVA=1.0) == pytest.approx(40.0, abs=1e-3)
+    assert _highest_load(passes, 100.0, scan_step_MVA=None) == 100.0
+
+
+def test_daily_cycle_needs_24_hourly_values() -> None:
+    with pytest.raises(ValueError, match="24 finite hourly values"):
+        DailyCycle([30.0] * 23, [1.0] * 23)
+
+
+def test_flat_cycle_rating_after_its_own_steady_state_is_the_normal_rating(model: ThermalModel) -> None:
+    rating = normal(model, 30.0)
+    preload = DailyCycle.flat(30.0, rating.L_MVA, load_in_MVA=True)
+    cycle = calc_cycle_rating(model, preload, DailyCycle.flat(30.0, 1.0), LIMITS["norm_max_HS_C"],
+                              LIMITS["norm_max_TO_C"], LIMITS["norm_max_LOL_pct"], LIMITS["norm_max_load_PU"])
+    assert cycle.L_MVA == pytest.approx(rating.L_MVA, rel=1e-3)
+    assert cycle.limited_by == rating.limited_by
+
+
+def test_cycle_rating_scales_the_rating_cycle_to_its_peak(top_oil_tfmr: Transformer) -> None:
+    model = ready(TopOilModel(top_oil_tfmr))
+    preload = DailyCycle.flat(30.0, 0.5)
+    peaky = DailyCycle([30.0] * 24, [0.5] * 16 + [1.0] * 4 + [0.5] * 4)
+    flat = calc_cycle_rating(model, preload, DailyCycle.flat(30.0, 1.0), 120.0, 105.0, 0.1, 2.0)
+    peak = calc_cycle_rating(model, preload, peaky, 120.0, 105.0, 0.1, 2.0)
+    assert peak.L_MVA > flat.L_MVA  # A 4 h peak can go higher than a load held all day
+    assert peak.scale == pytest.approx(peak.L_MVA / top_oil_tfmr.PU_base)
+    assert max(row.L for row in peak.simulation.rows) * top_oil_tfmr.MVA_base[0] == pytest.approx(peak.L_MVA, rel=1e-6)
 
 
 def test_seasonal_table_has_each_seasons_rating_in_order(top_oil_tfmr: Transformer) -> None:

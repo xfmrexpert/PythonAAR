@@ -120,6 +120,18 @@ def test_quasi_steady_state_reports_an_unsettled_cycle(model: ThermalModel) -> N
         model.run_to_quasi_steady_state(*QUICK_START, 60, max_cycles=1)
 
 
+def test_quasi_steady_state_settles_when_cooling_cycles_out_of_step_with_the_day(two_stage: Transformer) -> None:
+    # Fans on top oil at a load where they cycle every 15 h, so no day ends where it started
+    two_stage.switches_on = SwitchesOn.TopOil
+    two_stage.switch_up[0], two_stage.switch_down[1] = 65.0, 55.0
+    model = ready(TopOilModel(two_stage))
+    day = ([0, 24], [1.3, 1.3], [-10.0, -10.0])
+    result = model.run_to_quasi_steady_state(*day, 60, model.rated_start(-10.0, 0))
+    again = model.run_temperaturecalc(*day, 60, result.final)
+    assert again.T_hs_max == pytest.approx(result.T_hs_max, abs=0.1)
+    assert again.T_to_max == pytest.approx(result.T_to_max, abs=0.1)
+
+
 def test_entered_tau_to_overrides_the_calculated_one(top_oil_tfmr: Transformer) -> None:
     calculated = ready(TopOilModel(top_oil_tfmr))
     assert calculated.Tau_to[0] > 0

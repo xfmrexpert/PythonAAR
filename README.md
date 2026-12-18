@@ -34,6 +34,8 @@ depend on reproducible results.
   per-unit load cap:
   - a continuous normal rating;
   - long- and short-time emergency ratings, each starting from the normal rating's steady state.
+- **Load cycle ratings:** a 24-hour preload cycle of hourly air temperatures and loads, repeated to a quasi-steady
+  state, followed by a 24-hour rating cycle scaled to the highest peak load within the limits.
 - **Reporting:** rating tables printed to the console, written to an Excel workbook, and plotted with the limiting
   factor marked at each point.
 - **Transformer data** in a validated JSON format, with clear errors for missing or inconsistent inputs. Optional inputs
@@ -100,6 +102,31 @@ plot_aar(xfmr.name, table, Path("AAR.png"),
 
 `pythonaar.ieee_example` builds the example transformer from IEEE C57.91; `IEEE_example_tfmr().to_json(...)` writes it
 out as a starting point for your own data.
+
+### Load cycle ratings
+
+A `DailyCycle` holds 24 hourly air temperatures and loads, each value holding for its hour. Loads are per unit of the
+transformer's `PU_base` (`PU_base_MVA`, or the last stage's `MVA_base` if that is 0), or in MVA with
+`load_in_MVA=True`. `calc_cycle_rating` repeats the preload cycle until it ends where it began, then runs the rating
+cycle from there with its loads scaled. The rating is the highest peak load at which the rating cycle's peak top oil
+and hot spot and its loss of life stay within the limits. The preload is not scaled; to rate a repeating cycle, pass
+the same cycle as both.
+
+```python
+from pythonaar.aar import DailyCycle, calc_cycle_rating
+
+model = make_model(xfmr)
+model.init_model()
+air = [24, 23, 22, 22, 21, 21, 22, 24, 27, 30, 32, 34, 35, 36, 36, 35, 34, 32, 30, 28, 27, 26, 25, 24]
+shape = [0.6] * 8 + [0.8] * 6 + [1.0] * 6 + [0.8] * 4  # Load shape; only its proportions matter
+preload = DailyCycle(air, [0.7 * v for v in shape])
+rating = calc_cycle_rating(model, preload, DailyCycle(air, shape),
+                           max_HS_C=120, max_TO_C=105, max_LOL_pct=0.0133, max_load_PU=2.0)
+print(f"Peak {rating.L_MVA:.1f} MVA, limited by {rating.limited_by}")
+```
+
+For the flat profiles of an ambient adjusted rating table, this reduces to a steady state at the normal rating, with
+each emergency rating starting from that steady state, which is what `calc_aar_table` does.
 
 ## Documentation
 
@@ -264,11 +291,11 @@ Each entry may be `null`, `0` (both meaning "use the default for the cooling typ
 
 With `HotSpot` or `TopOil`, `null` means no switch in that direction. `switch_up` of the last stage and
 `switch_down[0]` are never used. `switch_down[i + 1]` must be below `switch_up[i]`, or the stage could flip every step.
-A simulation starts in stage 0 unless it is given another starting state. Ratings ignore the switch points: they are
-always calculated in the last stage with all cooling in service.
+A simulation starts in stage 0 unless it is given another starting state. Ratings switch as set, too; see the notes on
+ratings with automatic switching under [Known limitations](#known-limitations).
 
 With `Manual`, the switch points are ignored. Simulations start and stay in `manual_stage`, and ratings are calculated in
-it, e.g. to rate a transformer with its fans out of service.
+it, e.g. to rate a transformer with its fans out of service. With a single cooling stage, `Manual` makes no difference.
 
 The default switch points, in °C, are used when `switch_up` or `switch_down` is missing from the file. If a transformer
 switches automatically, has more than one cooling stage, and every switch point in use is `null`, the model warns and
@@ -354,10 +381,22 @@ same format.
 
 - **Methods, not certification.** The models follow IEEE C57.91 Clause 7 and Annex G, with the departures below. Results
   can differ from other implementations of the same methods.
-- **Rating assumptions.** Ratings are calculated in the top cooling stage with all cooling in service (or in the manual
-  stage, with `switches_on` set to `Manual`), at a constant air temperature. Each emergency rating starts from the normal
-  rating's steady state, holds the emergency load for its duration, and returns to the normal rating for the rest of a
-  24-hour aging window.
+- **Rating assumptions.** Ratings are calculated with the cooling switching as set, or held in its manual stage, at a
+  constant air temperature (or over the given cycles, for a load cycle rating). Each emergency rating starts from the
+  normal rating's steady state, holds the emergency load for its duration, and returns to the normal rating for the
+  rest of a 24-hour aging window.
+- **Ratings with automatic switching** are slower, and approximate:
+  - Each steady state starts from the start stage at its rated rises, as the result can depend on the path taken.
+  - A load at which the cooling cycles without settling is judged by the hottest point of the cycle, aging included,
+    which overstates the aging.
+  - Temperatures need not rise steadily with load. With top-oil control, the hot spot can overshoot while top oil
+    climbs to the switch-on point, so a load at which the cooling cycles can fail a limit that a higher load, with the
+    fans held on, meets. The search therefore steps up from no load (in steps of `scan_step_pct`, 5% of `PU_base` by
+    default) to the first load that fails, and the rating is the highest load below which every load passes. A band
+    of failing loads narrower than the step can be missed.
+  - When the cooling cycles on a period that doesn't line up with the day, a preload cycle never ends exactly where
+    it began. It is taken as settled once two days in a row reach the same peaks, and the rating cycle starts wherever
+    in the cooling cycle that day ended.
 - **Bottom-oil model departures from the Annex G listing:**
   - The top-of-duct oil and the winding's heat loss to it are solved together each step. The listing's one-step lag can
     lock into a step-to-step oscillation.
