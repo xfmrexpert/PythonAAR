@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from pythonaar.top_oil_model import TopOilModel
-from pythonaar.transformer import CoolingType, ModelType, TopOilMethod, Transformer, load_transformers
+from pythonaar.transformer import CoolingType, ModelType, SwitchesOn, TopOilMethod, Transformer, load_transformers
 
 
 def test_example_data_is_valid(top_oil_tfmr: Transformer, bottom_oil_tfmr: Transformer) -> None:
@@ -76,6 +76,13 @@ def test_fans_must_switch_off_below_where_they_switch_on(two_stage: Transformer)
     assert "switch_down[1] (100.0) must be below switch_up[0] (100.0)" in two_stage.validation_errors()
 
 
+@pytest.mark.parametrize("manual_stage", [0, 3, 1.0, True])
+def test_manual_stage_must_be_a_stage_number(two_stage: Transformer, manual_stage: object) -> None:
+    two_stage.manual_stage = manual_stage  # type: ignore[assignment]
+    assert any(e.startswith("manual_stage must be blank or an integer from 1 to num_stages (2)")
+               for e in two_stage.validation_errors())
+
+
 def test_model_reports_data_and_model_problems_together(top_oil_tfmr: Transformer) -> None:
     top_oil_tfmr.MVA_loss = -1.0
     with pytest.raises(ValueError, match="invalid transformer data for the TopOil model") as error:
@@ -88,6 +95,8 @@ def test_json_round_trip(tmp_path: Path, two_stage: Transformer) -> None:
     two_stage.Theta_bor[:2] = [25.0, 25.0]
     two_stage.Tau_to[1] = 150.0
     two_stage.top_oil_method = TopOilMethod.Guide2025
+    two_stage.switches_on = SwitchesOn.TopOil
+    two_stage.manual_stage = 1
     path = tmp_path / "tfmr.json"
     two_stage.to_json(path)
     data = json.loads(path.read_text())

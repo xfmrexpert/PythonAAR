@@ -23,8 +23,8 @@ depend on reproducible results.
     differential equations;
   - the Annex G **bottom-oil** (duct-oil) model, with winding, duct oil and bulk oil heat balances and
     temperature-dependent oil viscosity.
-- **Up to three cooling stages** (ONAN, ONAF, OFAF, ODAF), with optional automatic stage switching on hot-spot
-  temperature, with hysteresis.
+- **Up to three cooling stages** (ONAN, ONAF, OFAF, ODAF), switched automatically on hot-spot or top-oil temperature
+  with hysteresis, or held in one stage manually.
 - **Time-domain simulation** of any piecewise-linear load and ambient profile, reporting top oil, hot spot, aging
   acceleration factor and cumulative loss of life.
 - **Steady-state solutions** at constant load and ambient. A cooling stage that cycles on and off without settling is
@@ -253,17 +253,35 @@ Each entry may be `null`, `0` (both meaning "use the default for the cooling typ
 | `y` | bottom oil | Average-oil rise exponent           | 0.8  | 0.9  | 0.9  | 1.0  |
 | `z` | bottom oil | Top-to-bottom oil gradient exponent | 0.5  | 0.5  | 1.0  | 1.0  |
 
-#### Cooling stage switching (per stage)
+#### Cooling stage switching
 
-| Key           | Entry type       | Units       | Description                                                                     |
-| ------------- | ---------------- | ----------- | ------------------------------------------------------------------------------- |
-| `switch_up`   | number or `null` | hot-spot °C | Stage _i_ steps up to stage _i_ + 1 when the hot spot rises above this value.   |
-| `switch_down` | number or `null` | hot-spot °C | Stage _i_ drops back to stage _i_ − 1 when the hot spot falls below this value. |
+| Key            | Type                        | Default   | Description                                                                                                |
+| -------------- | --------------------------- | --------- | ---------------------------------------------------------------------------------------------------------- |
+| `switches_on`  | string                      | `HotSpot` | `HotSpot` or `TopOil`: the temperature the switch points are compared with. `Manual`: hold `manual_stage`. |
+| `manual_stage` | int or `null`               | `null`    | Stage held when `switches_on` is `Manual`, from 1 to `num_stages`. `null` means the highest stage.         |
+| `switch_up`    | per stage, number or `null` | see below | Stage _i_ steps up to stage _i_ + 1 when the temperature rises above this value, in °C.                    |
+| `switch_down`  | per stage, number or `null` | see below | Stage _i_ drops back to stage _i_ − 1 when the temperature falls below this value, in °C.                  |
 
-`null` means no switch in that direction. `switch_up` of the last stage and `switch_down[0]` are never used.
-`switch_down[i + 1]` must be below `switch_up[i]`, or the stage could flip every step. Without switch points, a
-time-domain simulation stays in the stage it starts in (stage 0 by default). Ratings ignore the switch points: they are
+With `HotSpot` or `TopOil`, `null` means no switch in that direction. `switch_up` of the last stage and
+`switch_down[0]` are never used. `switch_down[i + 1]` must be below `switch_up[i]`, or the stage could flip every step.
+A simulation starts in stage 0 unless it is given another starting state. Ratings ignore the switch points: they are
 always calculated in the last stage with all cooling in service.
+
+With `Manual`, the switch points are ignored. Simulations start and stay in `manual_stage`, and ratings are calculated in
+it, e.g. to rate a transformer with its fans out of service.
+
+The default switch points, in °C, are used when `switch_up` or `switch_down` is missing from the file. If a transformer
+switches automatically, has more than one cooling stage, and every switch point in use is `null`, the model warns and
+uses them too. They are hot-spot values; with `TopOil`, give switch points suited to top oil.
+
+| Key           | Stage 1 | Stage 2 | Stage 3 |
+| ------------- | ------- | ------- | ------- |
+| `switch_up`   | 80      | 85      | —       |
+| `switch_down` | —       | 73      | 78      |
+
+The transformer data itself is left blank, and the Word report marks the switch points as defaults. If only some switch
+points are given, there are no defaults: a blank one means no switch in that direction, so a stage with a blank
+`switch_up` is never left upward.
 
 #### Insulation aging
 
@@ -321,6 +339,8 @@ The blank time constants and exponents are calculated or take their defaults.
   "z": [null, null],
   "switch_up": [90.0, null],
   "switch_down": [null, 80.0],
+  "switches_on": "HotSpot",
+  "manual_stage": null,
   "insul_life_hrs": 180000.0,
   "aging_A": 39.1644908616188,
   "aging_B": 15000.0
@@ -334,9 +354,10 @@ same format.
 
 - **Methods, not certification.** The models follow IEEE C57.91 Clause 7 and Annex G, with the departures below. Results
   can differ from other implementations of the same methods.
-- **Rating assumptions.** Ratings are calculated in the top cooling stage with all cooling in service, at a constant air
-  temperature. Each emergency rating starts from the normal rating's steady state, holds the emergency load for its
-  duration, and returns to the normal rating for the rest of a 24-hour aging window.
+- **Rating assumptions.** Ratings are calculated in the top cooling stage with all cooling in service (or in the manual
+  stage, with `switches_on` set to `Manual`), at a constant air temperature. Each emergency rating starts from the normal
+  rating's steady state, holds the emergency load for its duration, and returns to the normal rating for the rest of a
+  24-hour aging window.
 - **Bottom-oil model departures from the Annex G listing:**
   - The top-of-duct oil and the winding's heat loss to it are solved together each step. The listing's one-step lag can
     lock into a step-to-step oscillation.

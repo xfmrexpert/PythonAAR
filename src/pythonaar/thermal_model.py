@@ -16,6 +16,7 @@
 """
 
 import copy
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -23,7 +24,7 @@ from math import exp
 from typing import ClassVar
 
 # The enums and Transformer are re-exported for scripts that import them from here
-from .transformer import Transformer, _stage_array, as_number, raise_if_errors, WdgMaterial, FluidType, CoolingType  # noqa: F401
+from .transformer import Transformer, SwitchesOn, _stage_array, _threshold_array, as_number, raise_if_errors, WdgMaterial, FluidType, CoolingType  # noqa: F401
 
 @dataclass
 class Temps:
@@ -140,6 +141,8 @@ class ThermalModel(ABC):
     SUM_MCp: list[float] = field(default_factory=_stage_array)  # Sum of masses times specific heats, per stage
 
     hold_stage: bool = False  # Keep the starting cooling stage instead of switching on hot spot
+    switch_up: list[float | None] = field(default_factory=_threshold_array)  # Hot spot to step up from each stage, in use
+    switch_down: list[float | None] = field(default_factory=_threshold_array)  # Hot spot to drop back from each stage, in use
 
     def aging_factor(self, T_hs: float) -> float:
         return exp(self.tfmr.aging_A - (self.tfmr.aging_B / (T_hs + 273)))
@@ -202,7 +205,23 @@ class ThermalModel(ABC):
         if not self.tfmr.structure_errors():
             errors += self.check_inputs()
         raise_if_errors(errors, f"{self.tfmr.name}: invalid transformer data for the {self.model_type} model")
+        self.switch_up, self.switch_down = self.tfmr.switch_points()
+        if self.tfmr.uses_default_switch_points():
+            n = self.tfmr.num_stages
+            warnings.warn(
+                f"{self.tfmr.name}: no cooling switch points given; using the defaults, switch_up "
+                f"{self.switch_up[: n - 1]} and switch_down {self.switch_down[1:n]} C {self.tfmr.switches_on.value}",
+                stacklevel=2,
+            )
         self.derive_parameters()
+
+    def start_stage(self) -> int:
+        """Stage a run starts in without an initial state: the manual stage, or else the first."""
+        return self.tfmr.manual_stage_index() if self.tfmr.switches_on == SwitchesOn.Manual else 0
+
+    def rating_stage(self) -> int:
+        """Stage ratings are calculated in: the manual stage, or else the last, with all cooling in service."""
+        return self.tfmr.manual_stage_index() if self.tfmr.switches_on == SwitchesOn.Manual else self.tfmr.num_stages - 1
 
     @abstractmethod
     def derive_parameters(self) -> None:
@@ -242,7 +261,7 @@ class ThermalModel(ABC):
 
         if initial is not None:
             self.check_stage(initial.stage)
-        in_temps = self.rated_start(air_temp_C) if initial is None else copy.copy(initial)
+        in_temps = self.rated_start(air_temp_C, self.start_stage()) if initial is None else copy.copy(initial)
         in_temps.T_a = air_temp_C
         out_temps = copy.copy(in_temps)
         out_temps.L = abs(load_pu)
@@ -282,17 +301,20 @@ class ThermalModel(ABC):
         )
 
     def cool_switch(self, in_temps: Temps) -> int:
-        """Next cooling stage, from the transformer's hot spot switch thresholds."""
+        """Next cooling stage: the manual stage, or from the switch points and the temperature switches_on names."""
+        if self.tfmr.switches_on == SwitchesOn.Manual:
+            return self.tfmr.manual_stage_index()
         stage = in_temps.stage
         if self.hold_stage:
             return stage
+        T = in_temps.T_to if self.tfmr.switches_on == SwitchesOn.TopOil else in_temps.T_hs
         if stage < self.tfmr.num_stages - 1:
-            threshold = self.tfmr.switch_up[stage]
-            if threshold is not None and in_temps.T_hs > threshold:
+            threshold = self.switch_up[stage]
+            if threshold is not None and T > threshold:
                 return stage + 1
         if stage > 0:
-            threshold = self.tfmr.switch_down[stage]
-            if threshold is not None and in_temps.T_hs < threshold:
+            threshold = self.switch_down[stage]
+            if threshold is not None and T < threshold:
                 return stage - 1
         return stage
 
@@ -333,7 +355,7 @@ class ThermalModel(ABC):
         KK = int(((time_end - time_start) / DT_Print) + 0.01)
         TIMP = [time_start + (K + 1) * DT_Print for K in range(KK + 1)]
 
-        in_temps = self.rated_start(AMB[0]) if initial is None else copy.copy(initial)
+        in_temps = self.rated_start(AMB[0], self.start_stage()) if initial is None else copy.copy(initial)
         in_temps.time = time_start / 60
 
         out_temps = Temps()

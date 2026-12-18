@@ -44,7 +44,7 @@ from .aar import AARTable, CalcAllAARs, default_aar_limits, limit_styles, rating
 from .models import make_model
 from .seasonal import Season, calc_seasonal_table
 from .thermal_model import ThermalModel
-from .transformer import ModelType, Transformer
+from .transformer import ModelType, SwitchesOn, Transformer
 
 
 
@@ -219,10 +219,16 @@ def _add_cooling_table(doc: DocxDocument, xfmr: Transformer) -> None:
         for cell, text in zip(row.cells[1:], values):
             _write(cell, text, align=WD_ALIGN_PARAGRAPH.CENTER, size_pt=9.5)
 
-    ups = [f"{i + 1}→{i + 2} at {_num(xfmr.switch_up[i])} °C" for i in range(n - 1) if xfmr.switch_up[i] is not None]
-    downs = [f"{i + 1}→{i} at {_num(xfmr.switch_down[i])} °C" for i in range(n - 1, 0, -1) if xfmr.switch_down[i] is not None]
+    if xfmr.switches_on == SwitchesOn.Manual:
+        if n > 1:
+            _note(doc, f"Cooling held manually in stage {xfmr.manual_stage_index() + 1}.")
+        return
+    switch_up, switch_down = xfmr.switch_points()
+    ups = [f"{i + 1}→{i + 2} at {_num(switch_up[i])} °C" for i in range(n - 1) if switch_up[i] is not None]
+    downs = [f"{i + 1}→{i} at {_num(switch_down[i])} °C" for i in range(n - 1, 0, -1) if switch_down[i] is not None]
     if ups or downs:
-        _note(doc, f"Cooling switches on hot spot temperature: {', '.join(ups + downs)}.")
+        default = " (defaults; none given)" if xfmr.uses_default_switch_points() else ""
+        _note(doc, f"Cooling switches on {xfmr.switches_on.value}{default}: {', '.join(ups + downs)}.")
 
 
 def _add_summary(doc: DocxDocument, xfmr: Transformer, heading_level: int) -> None:
@@ -328,8 +334,8 @@ def _add_title_page(
     doc.add_paragraph(
         " ".join([
             f"Ratings are calculated at constant air temperatures from {air_F[0]:.0f} °F to {air_F[-1]:.0f} °F "
-            f"in {step_F:g} °F steps, in the top cooling stage. Each emergency rating starts from the steady state "
-            "at the normal rating, at the same air temperature.",
+            f"in {step_F:g} °F steps, in the top cooling stage, or the manual stage where one is set. "
+            "Each emergency rating starts from the steady state at the normal rating, at the same air temperature.",
             *notes,
         ])
     )
@@ -470,8 +476,8 @@ def write_seasonal_report(
     _note(
         doc,
         " ".join([
-            "Ratings are at each season's rating air temperature, in the top cooling stage. Each emergency rating "
-            "starts from the steady state at the normal rating.",
+            "Ratings are at each season's rating air temperature, in the top cooling stage, or the manual stage "
+            "where one is set. Each emergency rating starts from the steady state at the normal rating.",
             *notes,
         ]),
     )

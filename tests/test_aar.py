@@ -21,9 +21,14 @@ from pythonaar.bottom_oil_model import BottomOilModel
 from pythonaar.seasonal import calc_seasonal_table
 from pythonaar.thermal_model import RatingResult, ThermalModel
 from pythonaar.top_oil_model import TopOilModel
-from pythonaar.transformer import Transformer
+from pythonaar.transformer import SwitchesOn, Transformer
 
 LIMITS = default_aar_limits()
+
+
+def ready(model: ThermalModel) -> ThermalModel:
+    model.init_model()
+    return model
 
 
 def normal(model: ThermalModel, air_temp_C: float, max_load_PU: float = LIMITS["norm_max_load_PU"]) -> RatingResult:
@@ -41,7 +46,9 @@ def lte(model: ThermalModel, air_temp_C: float, preload: RatingResult) -> Rating
 
 @pytest.fixture(params=["top", "bottom"])
 def model(request: pytest.FixtureRequest, top_oil_tfmr: Transformer, bottom_oil_tfmr: Transformer) -> ThermalModel:
-    return TopOilModel(top_oil_tfmr) if request.param == "top" else BottomOilModel(bottom_oil_tfmr)
+    model = TopOilModel(top_oil_tfmr) if request.param == "top" else BottomOilModel(bottom_oil_tfmr)
+    model.init_model()
+    return model
 
 
 def test_ratings_fall_as_air_temp_increases(model: ThermalModel) -> None:
@@ -73,6 +80,15 @@ def test_rating_leaves_fan_switching_as_it_was(model: ThermalModel) -> None:
 def test_negative_load_cap_is_rejected(model: ThermalModel) -> None:
     with pytest.raises(ValueError, match="max_load_PU"):
         normal(model, 30.0, max_load_PU=-1.0)
+
+
+def test_manual_cooling_rates_in_the_manual_stage(two_stage: Transformer) -> None:
+    full_cooling = normal(ready(TopOilModel(two_stage)), 30.0)
+    two_stage.switches_on = SwitchesOn.Manual
+    two_stage.manual_stage = 1
+    fans_off = normal(ready(TopOilModel(two_stage)), 30.0)
+    assert fans_off.temps.stage == 0
+    assert fans_off.L_MVA < full_cooling.L_MVA
 
 
 def test_seasonal_table_has_each_seasons_rating_in_order(top_oil_tfmr: Transformer) -> None:

@@ -15,6 +15,7 @@
 """Behaviour shared by the thermal models: runs, steady states, cooling stages and optional inputs."""
 
 import copy
+import warnings
 
 import pytest
 
@@ -22,7 +23,7 @@ from pythonaar.bottom_oil_model import BottomOilModel
 from pythonaar.models import make_model
 from pythonaar.thermal_model import CoolingCycleError, Temps, ThermalModel
 from pythonaar.top_oil_model import TopOilModel
-from pythonaar.transformer import ModelType, TopOilMethod, Transformer
+from pythonaar.transformer import ModelType, SwitchesOn, TopOilMethod, Transformer
 
 # 24 h at 0.8 PU with 1.3 PU from 12 to 16 h, the README quick start
 QUICK_START = ([0, 12, 12, 16, 16, 24], [0.8, 0.8, 1.3, 1.3, 0.8, 0.8], [30.0] * 6)
@@ -213,6 +214,49 @@ def test_held_stage_settles_instead_of_cycling(two_stage: Transformer) -> None:
     model.hold_stage = True
     state = model.run_to_steady_state(30.0, 1.1, initial=model.rated_start(30.0, 1))
     assert state.stage == 1
+
+
+def test_blank_switch_points_fall_back_to_the_defaults(two_stage: Transformer) -> None:
+    two_stage.switch_up[0] = None
+    two_stage.switch_down[1] = None
+    with pytest.warns(UserWarning, match="no cooling switch points given"):
+        model = TopOilModel(two_stage)
+        model.init_model()
+    assert two_stage.switch_up[0] is None  # The transformer data is left as entered
+    stage_0, stage_1 = Temps(stage=0, T_hs=80.5), Temps(stage=1, T_hs=72.5)
+    assert model.cool_switch(stage_0) == 1  # Fans on above 80 C
+    assert model.cool_switch(stage_1) == 0  # and off below 73 C
+
+
+@pytest.mark.parametrize("single_stage", [False, True])
+def test_no_default_switch_points_when_given_or_single_stage(two_stage: Transformer, single_stage: bool) -> None:
+    if single_stage:
+        two_stage.num_stages = 1
+        two_stage.switch_up[0] = None
+        two_stage.switch_down[1] = None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        model = ready(TopOilModel(two_stage))
+    assert model.switch_up[: two_stage.num_stages - 1] == two_stage.switch_up[: two_stage.num_stages - 1]
+
+
+@pytest.mark.parametrize("switches_on, expected", [(SwitchesOn.HotSpot, 0), (SwitchesOn.TopOil, 1)])
+def test_switch_points_compare_with_the_chosen_temperature(
+    two_stage: Transformer, switches_on: SwitchesOn, expected: int
+) -> None:
+    two_stage.switches_on = switches_on
+    model = ready(TopOilModel(two_stage))
+    assert model.cool_switch(Temps(stage=0, T_to=101.0, T_hs=95.0)) == expected  # switch_up[0] is 100 C
+
+
+@pytest.mark.parametrize("manual_stage, expected", [(None, 1), (1, 0)])
+def test_manual_cooling_holds_the_manual_stage(two_stage: Transformer, manual_stage: int | None, expected: int) -> None:
+    two_stage.switches_on = SwitchesOn.Manual
+    two_stage.manual_stage = manual_stage
+    model = ready(TopOilModel(two_stage))
+    assert model.start_stage() == model.rating_stage() == expected
+    result = model.run_temperaturecalc([0, 24], [1.3, 1.3], [40.0, 40.0], 60)  # Hot enough to switch automatically
+    assert result.final.stage == expected
 
 
 def test_bottom_oil_model_requires_bottom_oil_rise(top_oil_tfmr: Transformer) -> None:

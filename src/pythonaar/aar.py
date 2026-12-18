@@ -37,7 +37,7 @@ def FtoC(temp_F: float) -> float:
     return (temp_F - 32.0) * 5.0 / 9.0
 
 def _all_cooling_in_service(calc: Callable[..., RatingResult]) -> Callable[..., RatingResult]:
-    """Rate in the top cooling stage with no fan switching.
+    """Rate in the rating stage (the top, or the manual stage) with no fan switching.
 
     With hot spot fan control the steady state depends on the search path
     (hysteresis) and can cycle without settling, which the search reads as a
@@ -61,14 +61,13 @@ def calc_normal_AAR_at(model: ThermalModel,
                        max_LOL_pct: float, 
                        max_load_PU: float, 
                        LOL_window_hrs: float = 24.0) -> RatingResult:
-    """Search in MVA, with the PU cap based on the highest nameplate MVA."""
+    """Search in MVA, with the PU cap based on the highest nameplate MVA. The model must be initialized."""
     if not np.isfinite(max_load_PU) or max_load_PU < 0:
         raise ValueError("max_load_PU must be finite and nonnegative")
     xfmr = model.tfmr
     max_load_MVA = max_load_PU * xfmr.PU_base
-    stage = xfmr.num_stages - 1  # Highest cooling stage
-        
-    model.init_model()
+    stage = model.rating_stage()
+
     settled = model.rated_start(air_temp_C, stage)
 
     def steady_state(load_MVA: float) -> tuple[float, float, float]:
@@ -137,7 +136,7 @@ def calc_emergency_AAR_at(model: ThermalModel,
 
     max_load_MVA = max_load_PU * xfmr.PU_base
     # Start from the steady state the normal rating settled at
-    stage = xfmr.num_stages - 1
+    stage = model.rating_stage()
     start = copy.copy(preload.temps)
     start.T_a = air_temp_C
 

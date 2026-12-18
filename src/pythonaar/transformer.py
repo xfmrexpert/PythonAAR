@@ -50,6 +50,12 @@ class TopOilMethod(Enum):
     Guide1995 = "C57.91-1995 Clause 7"  # Exponentials, with the top oil time constant corrected for the step
     Guide2025 = "C57.91-2025 7.3.8"  # Equation (48) and the matching hot spot equation, solved as ODEs
 
+# What the cooling switch points are compared with, or Manual to hold manual_stage; the value is the display label
+class SwitchesOn(Enum):
+    HotSpot = "hot spot temperature"
+    TopOil = "top oil temperature"
+    Manual = "manual"
+
 MAX_STAGES = 3
 
 def _stage_array() -> list[float]:
@@ -65,6 +71,16 @@ def _stage_coolingtype_array() -> list[CoolingType]:
 def _threshold_array() -> list[float | None]:
     """None means no switch is defined in that direction for the stage."""
     return [None] * MAX_STAGES
+
+
+def _default_switch_up() -> list[float | None]:
+    """Hot spot (C) to step up from each stage; also used when every switch point is blank."""
+    return [80.0, 85.0, None]
+
+
+def _default_switch_down() -> list[float | None]:
+    """Hot spot (C) to drop back from each stage; also used when every switch point is blank."""
+    return [None, 73.0, 78.0]
 
 
 def _optional_stage_array() -> list[float | None]:
@@ -98,7 +114,8 @@ def raise_if_errors(errors: list[str], heading: str) -> None:
 
 
 # Per-stage fields are recognized by their default factory, so new ones are validated automatically
-_STAGE_FACTORIES = (_stage_array, _stage_int_array, _stage_coolingtype_array, _threshold_array, _optional_stage_array)
+_STAGE_FACTORIES = (_stage_array, _stage_int_array, _stage_coolingtype_array, _threshold_array, _optional_stage_array,
+                    _default_switch_up, _default_switch_down)
 
 @dataclass
 class Transformer:
@@ -154,9 +171,11 @@ class Transformer:
     # using a single RK4 step by specifying top_oil_method = TopOilMethod.Guide2025.
     top_oil_method: TopOilMethod = TopOilMethod.Guide2025  # Top oil model only
 
-    # Hot spot thresholds to move to the next/previous cooling stage
-    switch_up: list[float | None] = field(default_factory=_threshold_array)
-    switch_down: list[float | None] = field(default_factory=_threshold_array)
+    # Temperatures to move to the next/previous cooling stage, compared with the temperature switches_on names
+    switch_up: list[float | None] = field(default_factory=_default_switch_up)
+    switch_down: list[float | None] = field(default_factory=_default_switch_down)
+    switches_on: SwitchesOn = SwitchesOn.HotSpot
+    manual_stage: int | None = None  # Stage held when switches_on is Manual, 1..num_stages; None = the highest
 
     # Insulation aging
     insul_life_hrs:float = 180000.0  # Normal insulation life
@@ -169,6 +188,24 @@ class Transformer:
     def PU_base(self) -> float:
         """MVA defining 1 PU load: PU_base_MVA if set, otherwise the top cooling stage's rating."""
         return self.PU_base_MVA if self.PU_base_MVA > 0.0 else self.MVA_base[self.num_stages - 1]
+
+    def manual_stage_index(self) -> int:
+        """The 0-based stage held when switches_on is Manual."""
+        return (self.num_stages if self.manual_stage is None else self.manual_stage) - 1
+
+    def uses_default_switch_points(self) -> bool:
+        """True if the stage switches automatically between more than one stage and every switch point in use is blank."""
+        n = self.num_stages
+        return (n > 1
+                and self.switches_on != SwitchesOn.Manual
+                and all(v is None for v in self.switch_up[: n - 1])
+                and all(v is None for v in self.switch_down[1:n]))
+
+    def switch_points(self) -> tuple[list[float | None], list[float | None]]:
+        """The switch_up and switch_down temperatures in effect, falling back to the defaults if all are blank."""
+        if self.uses_default_switch_points():
+            return _default_switch_up(), _default_switch_down()
+        return list(self.switch_up), list(self.switch_down)
 
     def structure_errors(self) -> list[str]:
         """Problems with num_stages or the per-stage list lengths, which every other check relies on."""
@@ -221,6 +258,11 @@ class Transformer:
             errors.append(f"cool_fluid must be a FluidType, got {self.cool_fluid!r}")
         if not isinstance(self.top_oil_method, TopOilMethod):
             errors.append(f"top_oil_method must be a TopOilMethod, got {self.top_oil_method!r}")
+        if not isinstance(self.switches_on, SwitchesOn):
+            errors.append(f"switches_on must be a SwitchesOn, got {self.switches_on!r}")
+        ms = self.manual_stage
+        if ms is not None and (isinstance(ms, bool) or not isinstance(ms, int) or not 1 <= ms <= n):
+            errors.append(f"manual_stage must be blank or an integer from 1 to num_stages ({n}), got {ms!r}")
         non_negative("PU_base_MVA", self.PU_base_MVA)
         positive("MVA_loss", self.MVA_loss)
         number("T_loss", self.T_loss)
@@ -324,6 +366,8 @@ class Transformer:
             ]
         if "top_oil_method" in d:
             d["top_oil_method"] = _parse_enum(TopOilMethod, d["top_oil_method"], f"{path.name}: top_oil_method")
+        if "switches_on" in d:
+            d["switches_on"] = _parse_enum(SwitchesOn, d["switches_on"], f"{path.name}: switches_on")
         if "model_type" in d:
             d["model_type"] = _parse_enum(ModelType, d["model_type"], f"{path.name}: model_type")
         else:
